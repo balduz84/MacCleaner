@@ -4,7 +4,7 @@ import AppKit   // NSWorkspace (app icons)
 final class CleanerService {
 
     static let shared = CleanerService()
-    private let fm = FileManager.default
+    let fm = FileManager.default
 
     private init() {}
 
@@ -192,8 +192,10 @@ final class CleanerService {
         // ── System Cache ──────────────────────────────────────────────────────
         items += [
             CleanableItem(category: .systemCache, displayName: "User Cache (~Library/Caches)",
-                          path: "\(home)/Library/Caches", isSafe: false),            CleanableItem(category: .systemCache, displayName: "HTTP Storages app (Library/HTTPStorages)",
-                          path: "\(home)/Library/HTTPStorages", isSafe: true),        ]
+                          path: "\(home)/Library/Caches", isSafe: false),
+            CleanableItem(category: .systemCache, displayName: "HTTP Storages app (Library/HTTPStorages)",
+                          path: "\(home)/Library/HTTPStorages", isSafe: true),
+        ]
 
         // ── Trash ─────────────────────────────────────────────────────────────
         items += [
@@ -241,8 +243,10 @@ final class CleanerService {
             // Thumbnail QuickLook (rigenerati automaticamente)
             CleanableItem(category: .appState, displayName: "Cache QuickLook thumbnails",
                           path: "\(home)/Library/Caches/com.apple.QuickLook.thumbnailcache", isSafe: true),
-            CleanableItem(category: .appState, displayName: "QuickLook Cache (system)",
-                          path: "/private/var/folders", isSafe: false),
+            // Non /private/var/folders: lì vivono le cartelle temporanee e le
+            // cache di *ogni* utente e servizio di sistema, con socket e
+            // database in uso. Ciò che vi si può pulire davvero lo trovano
+            // scanTempFiles e scanCodeSignClones.
             // Cache font (rigenerata al login)
             CleanableItem(category: .appState, displayName: "System Font Cache",
                           path: "/System/Library/Caches/com.apple.fondd", isSafe: true),
@@ -251,8 +255,6 @@ final class CleanerService {
             // Cache Mail
             CleanableItem(category: .appState, displayName: "Cache Mail app",
                           path: "\(home)/Library/Caches/com.apple.mail", isSafe: true),
-            CleanableItem(category: .appState, displayName: "Downloaded Mail Attachments",
-                          path: "\(home)/Library/Mail", isSafe: false),
             // Spotlight (può crescere molto su dischi grandi)
             CleanableItem(category: .appState, displayName: "User Spotlight Cache",
                           path: "\(home)/Library/Caches/com.apple.Spotlight", isSafe: true),
@@ -302,6 +304,8 @@ final class CleanerService {
                           path: "\(home)/go/pkg/mod/cache", isSafe: true),
             CleanableItem(category: .devLanguages, displayName: "Maven Local Repository",
                           path: "\(home)/.m2/repository", isSafe: true),
+            CleanableItem(category: .devLanguages, displayName: "NuGet packages (.NET)",
+                          path: "\(home)/.nuget/packages", isSafe: true),
             CleanableItem(category: .devLanguages, displayName: "Flutter / Dart pub-cache",
                           path: "\(home)/.pub-cache", isSafe: true),
             CleanableItem(category: .devLanguages, displayName: "Composer Cache (PHP)",
@@ -310,7 +314,14 @@ final class CleanerService {
                           path: "\(home)/Library/Caches/uv", isSafe: true),
         ]
 
-        return items
+        // Preselezionati solo gli item sicuri: backup iOS, macchine virtuali
+        // Docker o simulatori non devono finire nella pulizia senza una
+        // scelta esplicita dell'utente.
+        return items.map { item in
+            var item = item
+            item.isSelected = item.isSafe
+            return item
+        }
     }
 
     // MARK: - Scan
@@ -336,57 +347,217 @@ final class CleanerService {
             for await item in group {
                 result.append(item)
             }
-            return result.sorted { a, b in
-                guard let ia = items.firstIndex(where: { $0.id == a.id }),
-                      let ib = items.firstIndex(where: { $0.id == b.id }) else { return false }
-                return ia < ib
-            }
+            let order = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($1.id, $0) })
+            return result.sorted { (order[$0.id] ?? 0) < (order[$1.id] ?? 0) }
         }
     }
 
     // MARK: - Clean
 
+    /// Cosa fare, come amministratore, di un path rifiutato per permessi.
+    enum PrivilegedAction: String {
+        /// Spostarlo nel Cestino, come fa il Finder.
+        case moveToTrash
+        /// Eliminarlo del tutto (app, file singoli, contenuto del Cestino).
+        case removeTree
+        /// Eliminare i file lasciando la struttura delle cartelle: i servizi
+        /// che scrivono in /var/log o /Library/Logs si aspettano di trovarla.
+        case removeFiles
+    }
+
+    struct PrivilegedRemoval {
+        let path: String
+        let action: PrivilegedAction
+    }
+
+    /// Un item durante la pulizia, fino alla misura finale.
+    private struct CleanAttempt {
+        let item: CleanableItem
+        /// `item.path` più gli `additionalPaths` ancora presenti.
+        let paths: [String]
+        let bytesBefore: Int64
+        let toTrash: Bool
+        var errors: [(reason: String, isPermission: Bool)] = []
+        var denied: [PrivilegedRemoval] = []
+
+        var hadProblems: Bool { !errors.isEmpty || !denied.isEmpty }
+    }
+
     /// Elimina i path selezionati. Non throwa: restituisce un CleanResult con
-    /// i byte liberati e la lista degli item saltati per errore/permessi.
+    /// lo spazio realmente liberato (misurato dopo l'eliminazione, non stimato
+    /// dalla scansione), quello spostato nel Cestino e gli item non puliti.
+    ///
+    /// Ogni path passa da `SafetyGuard` prima di essere toccato. Con
+    /// l'impostazione "sposta nel Cestino" gli elementi vengono spostati invece
+    /// che rimossi, tranne quelli che sono già nel Cestino: spostarli lì non
+    /// libererebbe nulla, quindi vengono eliminati definitivamente. Ciò che
+    /// l'utente non può rimuovere da solo viene ritentato alla fine con una
+    /// sola richiesta della password di amministratore. Il risultato di ogni
+    /// item finisce nel registro eliminazioni.
     func clean(
         items: [CleanableItem],
         progress: @escaping (CleanProgress) -> Void
     ) async -> CleanResult {
-        let toClean = items.filter { $0.isSelected && $0.exists && !$0.permissionDenied }
-        var freed: Int64 = 0
-        var skipped: [String] = []
-        var completed = 0
+        let safety = SafetyGuard.shared
+        let selected = items.filter { $0.isSelected && $0.exists && !$0.permissionDenied }
+        // Il Cestino si svuota per primo, così ciò che questa stessa pulizia vi
+        // sposta resta recuperabile.
+        let toClean = selected.filter { safety.isInTrash($0.path) }
+            + selected.filter { !safety.isInTrash($0.path) }
+        let useTrash = UserDefaults.standard.bool(forKey: AppSettings.Key.moveToTrash)
 
-        for item in toClean {
-            progress(CleanProgress(
-                completed: completed,
-                total: toClean.count,
-                currentItem: item.displayName,
-                bytesFreed: freed
-            ))
+        var result = CleanResult()
+        var log: [DeletionRecord] = []
+        var pending: [CleanAttempt] = []
 
-            let sizeBefore = directorySizeAndPermission(at: item.path).0
-            do {
-                if item.deleteEntireItem {
-                    try fm.removeItem(atPath: item.path)
-                } else {
-                    try deleteContents(at: item.path)
-                }
-                freed += sizeBefore
-            } catch {
-                skipped.append(item.displayName)
-            }
-            completed += 1
+        func report(_ completed: Int, _ name: String) {
+            progress(CleanProgress(completed: completed, total: toClean.count, currentItem: name,
+                                   bytesFreed: result.bytesFreed + result.bytesMovedToTrash))
         }
 
-        progress(CleanProgress(
-            completed: completed,
-            total: toClean.count,
-            currentItem: "Done",
-            bytesFreed: freed
-        ))
+        for (index, item) in toClean.enumerated() {
+            report(index, item.displayName)
 
-        return CleanResult(bytesFreed: freed, skippedItems: skipped)
+            let emptying = !item.deleteEntireItem
+            if let reason = safety.blockReason(for: item.path, emptyingOnly: emptying) {
+                result.failures.append(CleanFailure(name: item.displayName, reason: reason,
+                                                    isPermission: false, bytesLeft: item.sizeBytes))
+                continue
+            }
+            // Già sparito, ad esempio perché stava in una cartella pulita prima.
+            guard itemExists(item.path) else { continue }
+
+            let toTrash = useTrash && !safety.isInTrash(item.path)
+            let extras = item.additionalPaths.filter {
+                safety.blockReason(for: $0) == nil && itemExists($0)
+            }
+            let paths = [item.path] + extras
+            var attempt = CleanAttempt(item: item, paths: paths,
+                                       bytesBefore: ReclaimableSpace.of(paths),
+                                       toTrash: toTrash)
+            if emptying {
+                emptyContents(of: item.path, into: &attempt)
+                for extra in extras { removeEntirely(extra, into: &attempt) }
+            } else {
+                for path in paths { removeEntirely(path, into: &attempt) }
+            }
+
+            if attempt.denied.isEmpty {
+                finish(attempt, into: &result, log: &log)
+            } else {
+                pending.append(attempt)
+            }
+        }
+
+        // ── Secondo tentativo con privilegi di amministratore ────────────
+        if !pending.isEmpty {
+            report(toClean.count, "Authorization…")
+            let authorized = runPrivileged(pending.flatMap(\.denied))
+            for var attempt in pending {
+                let left = attempt.denied.filter {
+                    // removeFiles lascia le cartelle per scelta: conta solo
+                    // se dentro sono rimasti dei file.
+                    $0.action == .removeFiles ? sizeOnDisk(at: $0.path) > 0 : itemExists($0.path)
+                }
+                if !authorized || !left.isEmpty {
+                    attempt.errors.append((authorized ? "permission denied" : "authorization cancelled", true))
+                }
+                finish(attempt, into: &result, log: &log)
+            }
+        }
+
+        DeletionLogService.shared.append(log)
+        report(toClean.count, "Done")
+        return result
+    }
+
+    /// Misura ciò che resta e registra l'esito di un item.
+    private func finish(_ attempt: CleanAttempt, into result: inout CleanResult, log: inout [DeletionRecord]) {
+        // Senza errori non resta nulla da misurare: si evita di ripercorrere
+        // cartelle che possono contenere centinaia di migliaia di file.
+        let bytesLeft = attempt.hadProblems ? ReclaimableSpace.of(attempt.paths) : 0
+        let removed = max(0, attempt.bytesBefore - bytesLeft)
+        if attempt.toTrash {
+            result.bytesMovedToTrash += removed
+        } else {
+            result.bytesFreed += removed
+        }
+
+        let succeeded = attempt.errors.isEmpty
+        if let first = attempt.errors.first {
+            result.failures.append(CleanFailure(
+                name: attempt.item.displayName,
+                reason: first.reason,
+                isPermission: attempt.errors.contains(where: \.isPermission),
+                bytesLeft: bytesLeft))
+        }
+        log.append(DeletionRecord(date: Date(), path: attempt.item.path,
+                                  displayName: attempt.item.displayName,
+                                  source: attempt.item.category.rawValue,
+                                  bytes: removed, movedToTrash: attempt.toTrash,
+                                  succeeded: succeeded))
+    }
+
+    /// Rimuove `path` per intero (app, file, cartella orfana).
+    private func removeEntirely(_ path: String, into attempt: inout CleanAttempt) {
+        do {
+            try remove(path: path, useTrash: attempt.toTrash)
+        } catch where isNotFoundError(error) {
+            // Sparito nel frattempo: è il risultato voluto.
+        } catch {
+            if SafetyGuard.isSystemProtected(path) {
+                attempt.errors.append(("protected by System Integrity Protection", false))
+            } else if isPermissionError(error) {
+                attempt.denied.append(PrivilegedRemoval(
+                    path: path, action: attempt.toTrash ? .moveToTrash : .removeTree))
+            } else {
+                attempt.errors.append((error.localizedDescription, false))
+            }
+        }
+    }
+
+    /// Svuota una cartella lasciandola al suo posto. Prosegue anche se alcuni
+    /// figli non sono eliminabili: quelli rifiutati per permessi vengono
+    /// raccolti per il tentativo come amministratore.
+    private func emptyContents(of path: String, into attempt: inout CleanAttempt) {
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDirectory) else { return }
+        guard isDirectory.boolValue else {
+            removeEntirely(path, into: &attempt)
+            return
+        }
+
+        let children: [String]
+        do {
+            children = try fm.contentsOfDirectory(atPath: path)
+        } catch {
+            // La cartella stessa non è elencabile: di solito è la privacy di
+            // macOS (Accesso completo al disco), che nemmeno root supera.
+            attempt.errors.append((error.localizedDescription, isPermissionError(error)))
+            return
+        }
+
+        let inTrash = SafetyGuard.shared.isInTrash(path)
+        for name in children {
+            let child = (path as NSString).appendingPathComponent(name)
+            do {
+                try remove(path: child, useTrash: attempt.toTrash)
+            } catch where isNotFoundError(error) {
+                continue
+            } catch where SafetyGuard.isSystemProtected(child) {
+                // Contenuto di sistema protetto da SIP: resta dov'è per
+                // scelta di macOS, non è un errore da segnalare.
+                continue
+            } catch {
+                if isPermissionError(error) {
+                    let action: PrivilegedAction = attempt.toTrash ? .moveToTrash
+                        : inTrash ? .removeTree : .removeFiles
+                    attempt.denied.append(PrivilegedRemoval(path: child, action: action))
+                } else {
+                    attempt.errors.append((error.localizedDescription, false))
+                }
+            }
+        }
     }
 
     // MARK: - Disk Space
@@ -460,7 +631,7 @@ final class CleanerService {
         return await withTaskGroup(of: CleanableItem?.self) { group in
             for appURL in appURLs {
                 group.addTask { [self] in
-                    let (lastUsed, version) = self.mdlsInfo(appURL: appURL)
+                    let (lastUsed, version) = self.appInfo(appURL: appURL)
                     // includi se mai usata O usata prima del cutoff
                     let isUnused = lastUsed == nil || lastUsed! < cutoff
                     guard isUnused else { return nil }
@@ -601,95 +772,126 @@ final class CleanerService {
     /// Uses both kMDItemLastUsedDate and kMDItemLastOpenedDate, taking the
     /// most recent. Falls back to checking preferences / container existence
     /// to avoid false "Never opened" for apps Spotlight hasn't indexed yet.
-    private func mdlsInfo(appURL: URL) -> (lastUsed: Date?, version: String?) {
+    /// Version string and best-effort "last used" date for an app bundle.
+    func appInfo(appURL: URL) -> (lastUsed: Date?, version: String?) {
+        let bundleID = bundleIdentifier(appURL: appURL)
+        return (lastUsedDate(appURL: appURL, bundleID: bundleID),
+                bundleVersion(appURL: appURL))
+    }
+
+    /// `CFBundleIdentifier` straight from the bundle's Info.plist.
+    func bundleIdentifier(appURL: URL) -> String? {
+        infoPlist(appURL: appURL)?["CFBundleIdentifier"] as? String
+    }
+
+    private func bundleVersion(appURL: URL) -> String? {
+        guard let plist = infoPlist(appURL: appURL) else { return nil }
+        return (plist["CFBundleShortVersionString"] as? String)
+            ?? (plist["CFBundleVersion"] as? String)
+    }
+
+    private func infoPlist(appURL: URL) -> [String: Any]? {
+        let path = appURL.appendingPathComponent("Contents/Info.plist").path
+        guard let data = fm.contents(atPath: path) else { return nil }
+        return try? PropertyListSerialization.propertyList(
+            from: data, options: [], format: nil) as? [String: Any]
+    }
+
+    /// When the app was last used, or `nil` if nothing suggests it ever ran.
+    ///
+    /// Spotlight's `kMDItemLastUsedDate` is the authoritative source, but it is
+    /// `(null)` whenever the volume index is read-only or the bundle was never
+    /// indexed — on some machines that is *every* application, and the previous
+    /// implementation then reported the whole /Applications folder as unused.
+    /// So the Spotlight answer is combined with the traces an app leaves on
+    /// disk when it runs, and the most recent of them wins.
+    func lastUsedDate(appURL: URL, bundleID: String?) -> Date? {
+        var candidates: [Date] = []
+
+        if let spotlight = spotlightLastUsed(appURL: appURL) {
+            candidates.append(spotlight)
+        }
+        // Launching an app reads its executable, so the access time moves even
+        // when nothing else does.
+        if let executable = infoPlist(appURL: appURL)?["CFBundleExecutable"] as? String {
+            let exe = appURL.appendingPathComponent("Contents/MacOS/\(executable)")
+            if let rv = try? exe.resourceValues(forKeys: [.contentAccessDateKey]),
+               let accessed = rv.contentAccessDate {
+                candidates.append(accessed)
+            }
+        }
+        // Support files the app rewrites while it is in use.
+        for path in usageTracePaths(appURL: appURL, bundleID: bundleID) {
+            guard let attributes = try? fm.attributesOfItem(atPath: path),
+                  let modified = attributes[.modificationDate] as? Date else { continue }
+            candidates.append(modified)
+        }
+
+        // Anything in the future is a clock or restore artefact, not a launch.
+        let now = Date()
+        return candidates.filter { $0 <= now }.max()
+    }
+
+    /// Per-app files whose modification date tracks actual use.
+    private func usageTracePaths(appURL: URL, bundleID: String?) -> [String] {
+        let home = fm.homeDirectoryForCurrentUser.path
+        let name = appURL.deletingPathExtension().lastPathComponent
+        var paths: [String] = []
+
+        if let id = bundleID {
+            paths += [
+                "\(home)/Library/Preferences/\(id).plist",
+                "\(home)/Library/Saved Application State/\(id).savedState",
+                "\(home)/Library/Containers/\(id)/Data",
+                "\(home)/Library/Containers/\(id)",
+                "\(home)/Library/Application Support/\(id)",
+                "\(home)/Library/Caches/\(id)",
+                "\(home)/Library/HTTPStorages/\(id)",
+                "\(home)/Library/WebKit/\(id)",
+            ]
+        }
+        paths.append("\(home)/Library/Application Support/\(name)")
+        return paths.filter { fm.fileExists(atPath: $0) }
+    }
+
+    /// `kMDItemLastUsedDate` / `kMDItemLastOpenedDate`, when Spotlight has them.
+    private func spotlightLastUsed(appURL: URL) -> Date? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/mdls")
         process.arguments = [
             "-name", "kMDItemLastUsedDate",
             "-name", "kMDItemLastOpenedDate",
-            "-name", "kMDItemVersion",
             appURL.path
         ]
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = Pipe()
-        try? process.run()
+        guard (try? process.run()) != nil else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
 
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         let output = String(data: data, encoding: .utf8) ?? ""
 
-        var lastUsed: Date? = nil
-        var lastOpened: Date? = nil
-        var version: String? = nil
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
 
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd HH:mm:ss +zzzz"
-        df.locale = Locale(identifier: "en_US_POSIX")
-
-        for line in output.components(separatedBy: "\n") {
-            if line.contains("kMDItemLastUsedDate") && !line.contains("kMDItemLastOpenedDate") && !line.contains("null") {
-                let parts = line.components(separatedBy: "= ")
-                if parts.count >= 2 {
-                    let dateStr = parts[1].trimmingCharacters(in: .whitespaces)
-                    lastUsed = df.date(from: dateStr)
-                }
-            }
-            if line.contains("kMDItemLastOpenedDate") && !line.contains("null") {
-                let parts = line.components(separatedBy: "= ")
-                if parts.count >= 2 {
-                    let dateStr = parts[1].trimmingCharacters(in: .whitespaces)
-                    lastOpened = df.date(from: dateStr)
-                }
-            }
-            if line.contains("kMDItemVersion") && !line.contains("null") {
-                let parts = line.components(separatedBy: "= ")
-                if parts.count >= 2 {
-                    version = parts[1]
-                        .trimmingCharacters(in: .whitespaces)
-                        .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-                }
-            }
+        var dates: [Date] = []
+        for line in output.components(separatedBy: "\n") where !line.contains("(null)") {
+            guard let separator = line.range(of: "= ") else { continue }
+            let value = line[separator.upperBound...].trimmingCharacters(in: .whitespaces)
+            if let date = formatter.date(from: value) { dates.append(date) }
         }
-
-        // Take whichever date is more recent
-        let mdlsDate: Date?
-        switch (lastUsed, lastOpened) {
-        case (let a?, let b?): mdlsDate = a > b ? a : b
-        case (let a?, nil):    mdlsDate = a
-        case (nil, let b?):    mdlsDate = b
-        case (nil, nil):       mdlsDate = nil
-        }
-
-        // ── Fallback: if Spotlight has no date, check for signs of prior use ──
-        // Many apps write a preferences plist or create a container on first launch.
-        // If those exist we know the app was opened, but we don't know when
-        // (so we return a sentinel far in the past rather than nil, to avoid
-        //  the misleading "Never opened" label).
-        if mdlsDate == nil {
-            if let bundleID = Bundle(path: appURL.path)?.bundleIdentifier {
-                let home = fm.homeDirectoryForCurrentUser.path
-                let signals = [
-                    "\(home)/Library/Preferences/\(bundleID).plist",
-                    "\(home)/Library/Containers/\(bundleID)",
-                    "\(home)/Library/Application Support/\(bundleID)",
-                    "\(home)/Library/Group Containers/\(bundleID)",
-                ]
-                if signals.contains(where: { fm.fileExists(atPath: $0) }) {
-                    // App was opened before, but Spotlight lost the date.
-                    // Return distantPast so it still appears in the list as
-                    // "opened long ago" rather than "Never opened".
-                    return (Date.distantPast, version)
-                }
-            }
-        }
-
-        return (mdlsDate, version)
+        return dates.max()
     }
 
     // MARK: - APFS Volumes
 
-    /// Parses `diskutil apfs list` output and returns one APFSVolume per APFS volume found.
+    /// Volumes of the APFS container that holds the startup disk (System,
+    /// Data, Preboot, Recovery, VM), from `diskutil apfs list`. Other
+    /// containers — simulator runtimes, external disks — are disk images or
+    /// other disks: counting them mixed up space that is not used here.
     func scanAPFSVolumes() async -> [APFSVolume] {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
@@ -698,28 +900,25 @@ final class CleanerService {
         process.standardOutput = pipe
         process.standardError = Pipe()
         try? process.run()
-        process.waitUntilExit()
         let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        process.waitUntilExit()
 
-        var results: [APFSVolume] = []
+        var containers: [[APFSVolume]] = []
+        var startupContainer: Int? = nil
         var currentDisk: String? = nil
         var currentRole: APFSVolume.Role? = nil
 
         for line in output.components(separatedBy: "\n") {
-            // Match volume line: "APFS Volume Disk (Role):   disk3s1 (Data)"
+            if line.contains("+-- Container ") {
+                containers.append([])
+                continue
+            }
+            // "APFS Volume Disk (Role):   disk3s1 (Data)"
             if line.contains("APFS Volume Disk") {
-                // Extract disk id and role from e.g. "disk3s5 (System)"
-                let parts = line.components(separatedBy: ":")
-                guard parts.count >= 2 else { continue }
-                let right = parts[parts.count - 1].trimmingCharacters(in: .whitespaces)
-                // right = "disk3s5 (System)"
-                let tokens = right.components(separatedBy: " ")
-                currentDisk = tokens.first
-                // Role is inside parentheses, or "No specific role"
-                if right.contains("No specific role") {
-                    currentRole = .unknown
-                } else if let open = right.firstIndex(of: "("),
-                          let close = right.firstIndex(of: ")") {
+                let right = line.components(separatedBy: ":").last?
+                    .trimmingCharacters(in: .whitespaces) ?? ""
+                currentDisk = right.components(separatedBy: " ").first
+                if let open = right.firstIndex(of: "("), let close = right.firstIndex(of: ")") {
                     let roleName = String(right[right.index(after: open)..<close])
                     currentRole = APFSVolume.Role(rawValue: roleName) ?? .unknown
                 } else {
@@ -727,23 +926,27 @@ final class CleanerService {
                 }
                 continue
             }
-
-            // Match capacity line: "Capacity Consumed:         226172026880 B (226.2 GB)"
-            if line.contains("Capacity Consumed"), let disk = currentDisk, let role = currentRole {
-                let parts = line.components(separatedBy: ":")
-                guard parts.count >= 2 else { continue }
-                let right = parts[parts.count - 1].trimmingCharacters(in: .whitespaces)
-                // right = "226172026880 B (226.2 GB)"
-                let bytesStr = right.components(separatedBy: " ").first ?? "0"
-                let bytes = Int64(bytesStr) ?? 0
-                results.append(APFSVolume(diskID: disk, role: role, bytes: bytes))
+            // The container whose Data volume is mounted where macOS expects it.
+            if line.contains("Mount Point:"), !line.contains("Snapshot"),
+               line.components(separatedBy: "Mount Point:").last?
+                   .trimmingCharacters(in: .whitespaces) == DataVolume.mountPoint {
+                startupContainer = containers.count - 1
+                continue
+            }
+            // "Capacity Consumed:         226172026880 B (226.2 GB)"
+            if line.contains("Capacity Consumed"), let disk = currentDisk, let role = currentRole,
+               !containers.isEmpty {
+                let right = line.components(separatedBy: ":").last?
+                    .trimmingCharacters(in: .whitespaces) ?? ""
+                let bytes = Int64(right.components(separatedBy: " ").first ?? "") ?? 0
+                containers[containers.count - 1].append(APFSVolume(diskID: disk, role: role, bytes: bytes))
                 currentDisk = nil
                 currentRole = nil
-                continue
             }
         }
 
-        return results.sorted { $0.bytes > $1.bytes }
+        let volumes = startupContainer.map { containers[$0] } ?? containers.first ?? []
+        return volumes.sorted { $0.bytes > $1.bytes }
     }
 
     // MARK: - Git temporary pack files
@@ -850,26 +1053,11 @@ final class CleanerService {
             return (0, true)
         }
 
-        var size: Int64 = 0
-        guard let enumerator = fm.enumerator(
-            at: URL(fileURLWithPath: path),
-            includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey],
-            options: [.skipsHiddenFiles],
-            errorHandler: { _, _ in
-                return false   // salta la sottocartella senza marcare denied
-            }
-        ) else {
-            return (0, true)
-        }
-
-        for case let fileURL as URL in enumerator {
-            guard let rv = try? fileURL.resourceValues(
-                forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey]
-            ) else { continue }
-            size += Int64(rv.totalFileAllocatedSize ?? rv.fileAllocatedSize ?? 0)
-        }
-        // denied è false: il root è accessibile (le sottocartelle protette sono solo parziali)
-        return (size, false)
+        // Spazio realmente recuperabile: i cloni APFS non si contano una
+        // volta per copia (vedi ReclaimableSpace). I file nascosti si
+        // contano, perché la pulizia elimina anche quelli; le sottocartelle
+        // illeggibili si saltano senza marcare denied.
+        return (ReclaimableSpace.of([path]), false)
     }
 
     // Wrapper retrocompatibile usato da scanLargeDownloads
@@ -877,29 +1065,143 @@ final class CleanerService {
         directorySizeAndPermission(at: path).0
     }
 
-    /// Elimina il contenuto della directory senza rimuovere la directory stessa.
-    /// Prosegue anche se alcuni figli non sono eliminabili (permessi),
-    /// restituisce la lista dei nomi saltati.
-    @discardableResult
-    private func deleteContents(at path: String) throws -> [String] {
-        var isDirectory: ObjCBool = false
-        guard fm.fileExists(atPath: path, isDirectory: &isDirectory) else { return [] }
-
-        if isDirectory.boolValue {
-            let contents = try fm.contentsOfDirectory(atPath: path)
-            var skipped: [String] = []
-            for name in contents {
-                let child = (path as NSString).appendingPathComponent(name)
-                do {
-                    try fm.removeItem(atPath: child)
-                } catch {
-                    skipped.append(name)
-                }
+    /// True quando l'errore è un rifiuto di permessi, non un problema reale.
+    func isPermissionError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain {
+            switch nsError.code {
+            case NSFileWriteNoPermissionError, NSFileReadNoPermissionError,
+                 NSFileWriteVolumeReadOnlyError:
+                return true
+            default: break
             }
-            return skipped
+        }
+        if nsError.domain == NSPOSIXErrorDomain {
+            return nsError.code == Int(EACCES) || nsError.code == Int(EPERM)
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isPermissionError(underlying)
+        }
+        return false
+    }
+
+    /// True quando il path non esiste più (rimosso nel frattempo da altri).
+    func isNotFoundError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain {
+            return nsError.code == NSFileNoSuchFileError
+        }
+        return nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT)
+    }
+
+    /// Sposta nel Cestino path che l'utente non può rimuovere da solo.
+    ///
+    /// Più di metà delle app in /Applications appartiene a `root` (tutte quelle
+    /// installate dal Mac App Store): il loro contenuto non è scrivibile
+    /// dall'utente, quindi né `removeItem` né `trashItem` funzionano. Finder in
+    /// quel caso chiede la password di amministratore, e questo fa lo stesso —
+    /// una sola richiesta per l'intero gruppo, annullabile.
+    ///
+    /// - Returns: i path effettivamente spostati.
+    func authenticatedMoveToTrash(paths: [String]) -> Set<String> {
+        let existing = paths.filter(itemExists)
+        runPrivileged(existing.map { PrivilegedRemoval(path: $0, action: .moveToTrash) })
+        return Set(existing.filter { !itemExists($0) })
+    }
+
+    /// Esegue come amministratore, con una sola richiesta di password, le
+    /// rimozioni che l'utente non può fare da solo.
+    ///
+    /// - Returns: `false` se la richiesta è stata annullata o non è partita.
+    @discardableResult
+    func runPrivileged(_ removals: [PrivilegedRemoval]) -> Bool {
+        // Un path con un a capo romperebbe il file di elenco. Il guard viene
+        // ripetuto qui: è l'ultimo controllo prima di un comando privilegiato.
+        let valid = removals.filter {
+            !$0.path.contains("\n")
+                && itemExists($0.path)
+                && SafetyGuard.shared.blockReason(for: $0.path,
+                                                  emptyingOnly: $0.action == .removeFiles) == nil
+        }
+        guard !valid.isEmpty else { return true }
+
+        var lists: [URL] = []
+        defer { lists.forEach { try? fm.removeItem(at: $0) } }
+        guard let command = privilegedCommand(
+            for: valid, listDirectory: URL(fileURLWithPath: NSTemporaryDirectory()), lists: &lists
+        ) else { return false }
+
+        let script = "do shell script \(appleScriptString(command)) with administrator privileges"
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", script]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        guard (try? process.run()) != nil else { return false }
+        process.waitUntilExit()
+        return process.terminationStatus == 0
+    }
+
+    /// Il comando `sh` per `runPrivileged`. I path passano da file di elenco
+    /// scritti in `listDirectory` (aggiunti a `lists`), così nessuno di essi
+    /// finisce dentro il comando: vengono interpolati solo nomi generati qui.
+    func privilegedCommand(for removals: [PrivilegedRemoval],
+                           listDirectory: URL,
+                           lists: inout [URL]) -> String? {
+        let trash = shellQuote(SafetyGuard.shared.trashPath)
+        let bodies: [PrivilegedAction: String] = [
+            // Un nome già presente nel Cestino riceve un numero, come nel Finder.
+            .moveToTrash: "b=$(/usr/bin/basename \"$p\"); t=\(trash)/\"$b\"; n=2; "
+                + "while [ -e \"$t\" ] || [ -L \"$t\" ]; do t=\(trash)/\"$b $n\"; n=$((n+1)); done; "
+                + "/bin/mv -f \"$p\" \"$t\";",
+            .removeTree: "/bin/rm -rf \"$p\";",
+            .removeFiles: "if [ -d \"$p\" ] && [ ! -L \"$p\" ]; then "
+                + "/usr/bin/find -x \"$p\" -type f -delete; else /bin/rm -f \"$p\"; fi;",
+        ]
+
+        let batch = UUID().uuidString
+        var command = ""
+        for action in [PrivilegedAction.moveToTrash, .removeTree, .removeFiles] {
+            let paths = removals.filter { $0.action == action }.map(\.path)
+            guard !paths.isEmpty, let body = bodies[action] else { continue }
+            let list = listDirectory.appendingPathComponent("maccleaner-\(batch)-\(action.rawValue).list")
+            guard (try? (paths.joined(separator: "\n") + "\n")
+                    .write(to: list, atomically: true, encoding: .utf8)) != nil else { return nil }
+            lists.append(list)
+            command += "while IFS= read -r p || [ -n \"$p\" ]; do "
+                + "[ -e \"$p\" ] || [ -L \"$p\" ] || continue; \(body) "
+                + "done < \(shellQuote(list.path)); "
+        }
+        // L'esito di ogni path si verifica dopo, sul disco: un singolo errore
+        // non deve far sembrare annullata l'intera richiesta.
+        return command + "exit 0"
+    }
+
+    /// `command` come stringa AppleScript tra virgolette.
+    func appleScriptString(_ command: String) -> String {
+        let escaped = command
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
+    }
+
+    private func shellQuote(_ path: String) -> String {
+        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Come `fileExists`, ma vero anche per un link simbolico il cui
+    /// bersaglio non esiste più (`attributesOfItem` non segue il link).
+    func itemExists(_ path: String) -> Bool {
+        (try? fm.attributesOfItem(atPath: path)) != nil
+    }
+
+    /// Rimuove un path, spostandolo nel Cestino quando richiesto.
+    func remove(path: String, useTrash: Bool) throws {
+        if useTrash {
+            try fm.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
         } else {
             try fm.removeItem(atPath: path)
-            return []
         }
     }
 }

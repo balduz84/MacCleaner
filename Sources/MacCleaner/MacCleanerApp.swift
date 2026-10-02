@@ -1,6 +1,5 @@
 import SwiftUI
 
-@main
 struct MacCleanerApp: App {
 
     @ObservedObject private var lm = LanguageManager.shared
@@ -10,7 +9,7 @@ struct MacCleanerApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(lm)
-                .frame(minWidth: 860, minHeight: 600)
+                .frame(minWidth: 1000, minHeight: 640)
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)

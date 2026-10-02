@@ -3,10 +3,12 @@ import SwiftUI
 // MARK: - AppTab
 
 enum AppTab: String, CaseIterable, Hashable {
-    case clean    = "clean"
-    case analyze  = "analyze"
-    case storage  = "storage"
-    case settings = "settings"
+    case clean       = "clean"
+    case analyze     = "analyze"
+    case storage     = "storage"
+    case uninstaller = "uninstaller"
+    case system      = "system"
+    case settings    = "settings"
 }
 
 // MARK: - AnalyzeRequest
@@ -31,7 +33,7 @@ struct ContentView: View {
             switch activeTab {
             case .clean:
                 NavigationSplitView {
-                    SidebarView(vm: vm)
+                    SidebarView(vm: vm) { activeTab = .storage }
                 } detail: {
                     DetailView(vm: vm)
                 }
@@ -59,6 +61,18 @@ struct ContentView: View {
                     ToolbarItem(placement: .principal) { tabPicker }
                 }
 
+            case .uninstaller:
+                UninstallerView()
+                    .toolbar {
+                        ToolbarItem(placement: .principal) { tabPicker }
+                    }
+
+            case .system:
+                SystemView()
+                    .toolbar {
+                        ToolbarItem(placement: .principal) { tabPicker }
+                    }
+
             case .settings:
                 SettingsView()
                     .toolbar {
@@ -67,6 +81,9 @@ struct ContentView: View {
             }
         }
         .navigationTitle("Mac Cleaner")
+        // The window title repeated the app name and took the toolbar space
+        // the tab picker needs.
+        .modifier(HiddenToolbarTitle())
         // Inject the shared store so StorageView and any future tab
         // can access scan results without creating their own scan.
         .environmentObject(vm as AppScanStore)
@@ -82,14 +99,23 @@ struct ContentView: View {
                 .tag(AppTab.analyze)
             Label(lm[.tabStorage], systemImage: "internaldrive.fill")
                 .tag(AppTab.storage)
+            Label(lm[.tabApps], systemImage: "trash.square.fill")
+                .tag(AppTab.uninstaller)
+            Label(lm[.tabSystem], systemImage: "gauge.with.dots.needle.50percent")
+                .tag(AppTab.system)
             Label(lm[.tabSettings], systemImage: "gearshape.fill")
                 .tag(AppTab.settings)
         }
         .pickerStyle(.segmented)
-        .frame(width: 380)
+        .labelStyle(.titleOnly)
+        .fixedSize()
     }
 
     // ── Toolbar buttons (Clean tab only) ─────────────────────────────────
+    //
+    // Only scanning lives here. The Clean button is in the bar at the bottom
+    // of the list: in the toolbar it ended up in the overflow menu whenever
+    // the window was not wide enough.
 
     @ViewBuilder
     private var toolbarButtons: some View {
@@ -100,44 +126,34 @@ struct ContentView: View {
             } label: {
                 Label(lm[.btnScan], systemImage: "magnifyingglass")
             }
-            .buttonStyle(.borderedProminent)
 
         case .scanning:
             ProgressView()
-                .scaleEffect(0.7)
-            Text(lm[.statusScanning])
-                .foregroundStyle(.secondary)
+                .controlSize(.small)
 
-        case .ready:
+        case .ready, .done:
             Button {
                 vm.scan()
             } label: {
                 Label(lm[.btnRescan], systemImage: "arrow.clockwise")
             }
-
-            Button {
-                vm.clean()
-            } label: {
-                Label(String(format: lm[.btnCleanFmt],
-                             ByteCountFormatter.string(fromByteCount: vm.selectedBytes, countStyle: .file)),
-                      systemImage: "trash.fill")
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
-            .disabled(vm.selectedBytes == 0)
+            .help(lm[.btnRescan])
 
         case .cleaning:
             ProgressView(value: vm.progress.fraction)
                 .frame(width: 120)
-            Text(lm[.statusCleaning])
-                .foregroundStyle(.secondary)
+        }
+    }
+}
 
-        case .done:
-            Button {
-                vm.resetToReady()
-            } label: {
-                Label(lm[.btnRescan], systemImage: "arrow.clockwise")
-            }
+// MARK: - HiddenToolbarTitle
+
+private struct HiddenToolbarTitle: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            content.toolbar(removing: .title)
+        } else {
+            content
         }
     }
 }
@@ -147,6 +163,7 @@ struct ContentView: View {
 struct SidebarView: View {
     @EnvironmentObject var lm: LanguageManager
     @ObservedObject var vm: CleanerViewModel
+    var onShowStorage: (() -> Void)? = nil
 
     var body: some View {
         List(selection: $vm.selectedCategory) {
@@ -154,7 +171,8 @@ struct SidebarView: View {
             DiskSpaceBarView(
                 total: vm.diskTotal,
                 free: vm.diskFree,
-                toFree: vm.selectedBytes
+                toFree: vm.selectedBytes,
+                onShowStorage: onShowStorage
             )
             .listRowSeparator(.hidden)
             .padding(.bottom, 8)
@@ -173,45 +191,39 @@ struct SidebarView: View {
                     .listRowSeparator(.hidden)
             } else {
                 Section(lm[.sideCategories]) {
-                    // ── "All Files" row ──────────────────────────────────────
-                    HStack(spacing: 10) {
-                        Image(systemName: "square.grid.2x2.fill")
-                            .foregroundStyle(Color.accentColor)
-                            .frame(width: 20)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(lm[.sideAllFiles])
-                                .font(.body)
-                            Text(ByteCountFormatter.string(
-                                    fromByteCount: vm.totalFoundBytes, countStyle: .file))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                    }
-                    .padding(.vertical, 2)
+                    SidebarRowView(
+                        icon: "square.grid.2x2.fill",
+                        tint: .accentColor,
+                        title: lm[.sideAllFiles],
+                        totalBytes: vm.totalFoundBytes,
+                        selectedBytes: vm.selectedBytes,
+                        selection: vm.selectionState(in: nil),
+                        onToggle: { vm.toggleSelection(in: nil) }
+                    )
                     .contentShape(Rectangle())
                     .onTapGesture { vm.selectedCategory = nil }
                     .tag(CleanCategory?.none)
 
-                    // ── One row per category ─────────────────────────────────
-                    ForEach(CleanCategory.allCases) { cat in
-                        if let catItems = vm.itemsByCategory[cat], catItems.contains(where: \.exists) {
-                            CategoryRowView(
-                                category: cat,
-                                totalBytes: vm.categoryBytes(cat),
-                                selectedBytes: vm.categorySelectedBytes(cat),
-                                isAllSelected: vm.isAllSelected(cat)
-                            )
-                            .contentShape(Rectangle())
-                            .onTapGesture { vm.selectedCategory = cat }
-                            .tag(Optional(cat))
-                        }
+                    ForEach(vm.categoriesWithData) { cat in
+                        SidebarRowView(
+                            icon: cat.icon,
+                            tint: cat.tint,
+                            title: cat.localizedName(lm: lm),
+                            totalBytes: vm.categoryBytes(cat),
+                            selectedBytes: vm.categorySelectedBytes(cat),
+                            selection: vm.selectionState(in: cat),
+                            isLocked: vm.isLocked(cat),
+                            onToggle: { vm.toggleSelection(in: cat) }
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture { vm.selectedCategory = cat }
+                        .tag(Optional(cat))
                     }
                 }
             }
         }
         .listStyle(.sidebar)
-        .frame(minWidth: 240)
+        .navigationSplitViewColumnWidth(min: 250, ideal: 270)
     }
 }
 // MARK: - Detail
@@ -241,11 +253,19 @@ struct DetailView: View {
                     if vm.hasPermissionDeniedItems {
                         PermissionBannerView()
                     }
-                    itemListOrCategory
+                    ItemsListView(
+                        items: vm.listedItems(in: vm.selectedCategory),
+                        selectedCategory: vm.selectedCategory,
+                        selection: vm.selectionState(in: vm.selectedCategory),
+                        onToggle: { vm.toggleSelection(itemID: $0) },
+                        onToggleAll: { vm.toggleSelection(in: vm.selectedCategory) },
+                        onExclude: { vm.exclude(itemID: $0) }
+                    )
+                    CleanActionBar(vm: vm)
                 }
 
-            case .done:
-                itemListOrCategory
+            case .done(let result):
+                DoneView(result: result) { vm.resetToReady() }
 
             case .cleaning:
                 CleaningProgressView(progress: vm.progress)
@@ -266,30 +286,6 @@ struct DetailView: View {
                 .padding()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        }
-    }
-
-    @ViewBuilder
-    private var itemListOrCategory: some View {
-        let displayItems: [CleanableItem] = {
-            if let cat = vm.selectedCategory {
-                return vm.items.filter { $0.category == cat && $0.exists }
-            }
-            return vm.items.filter(\.exists)
-        }()
-
-        if case .done(let freed, let skipped) = vm.state {
-            DoneView(bytesFreed: freed, skippedItems: skipped) { vm.resetToReady() }
-        } else {
-            ItemsListView(
-                items: displayItems,
-                selectedCategory: vm.selectedCategory,
-                onToggle: { vm.toggleSelection(itemID: $0) },
-                onSelectAll: { cat, val in
-                    if let cat { vm.selectAll(in: cat, value: val) }
-                    else { vm.selectAllCategories(value: val) }
-                }
-            )
         }
     }
 }

@@ -24,7 +24,7 @@ struct SpaceTreeView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(lm[.treeTitle])
                         .font(.title2.bold())
-                    Text(lm[.treeScanning])
+                    Text(lm[.treeHint])
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -58,7 +58,7 @@ struct SpaceTreeView: View {
 
             // ── Legenda colori ─────────────────────────────────────────────
             HStack(spacing: 16) {
-                Text("Size:")
+                Text(lm[.treeSizeLegend])
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 sizeKey(color: .red,    label: "> 1 GB")
@@ -66,7 +66,7 @@ struct SpaceTreeView: View {
                 sizeKey(color: .yellow, label: "> 10 MB")
                 sizeKey(color: .green,  label: "≤ 10 MB")
                 Spacer()
-                Text("🔒 = Access denied")
+                Text(lm[.treeAccessDenied])
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -121,7 +121,14 @@ struct SpaceTreeView: View {
                 nodeToDeleteParent = nil
             }
         } message: { node in
-            Text(String(format: lm[.treeDeleteConfirmFmt], node.name, node.sizeFormatted) + "\n" + lm[.treeDeleteConfirmMsg])
+            // Same rule as the clean-up: the Trash when the setting asks for it.
+            if AppSettings.shared.moveToTrash {
+                Text(String(format: lm[.treeTrashConfirmFmt], node.name, node.sizeFormatted)
+                     + "\n" + lm[.confirmMsgTrash])
+            } else {
+                Text(String(format: lm[.treeDeleteConfirmFmt], node.name, node.sizeFormatted)
+                     + "\n" + lm[.treeDeleteConfirmMsg])
+            }
         }
         .alert(lm[.treeDeleteConfirmTitle], isPresented: $showErrorAlert) {
             Button("OK", role: .cancel) {}

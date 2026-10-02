@@ -8,7 +8,7 @@ enum AppState {
     case scanning
     case ready
     case cleaning
-    case done(bytesFreed: Int64, skipped: [String])
+    case done(CleanResult)
     case error(String)
 }
 
@@ -24,7 +24,7 @@ extension AppState: Equatable {
     static func == (lhs: AppState, rhs: AppState) -> Bool {
         switch (lhs, rhs) {
         case (.idle, .idle), (.scanning, .scanning), (.ready, .ready), (.cleaning, .cleaning): return true
-        case (.done(let a, _), .done(let b, _)): return a == b
+        case (.done(let a), .done(let b)): return a == b
         case (.error(let a), .error(let b)): return a == b
         default: return false
         }

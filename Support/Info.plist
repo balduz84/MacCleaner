@@ -1,33 +1,40 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
-    <key>CFBundleExecutable</key>
-    <string>MacCleaner</string>
-    <key>CFBundleIdentifier</key>
-    <string>com.silviobalduzzi.maccleaner</string>
-    <key>CFBundleName</key>
-    <string>Mac Cleaner</string>
-    <key>CFBundleDisplayName</key>
-    <string>Mac Cleaner</string>
-    <key>CFBundleVersion</key>
-    <string>1.0.4</string>
-    <key>CFBundleShortVersionString</key>
-    <string>1.0.4</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleSignature</key>
-    <string>????</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-    <key>NSPrincipalClass</key>
-    <string>NSApplication</string>
-    <key>NSSupportsAutomaticGraphicsSwitching</key>
-    <true/>
+	<key>CFBundleDisplayName</key>
+	<string>Mac Cleaner</string>
+	<key>CFBundleExecutable</key>
+	<string>MacCleaner</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.silviobalduzzi.maccleaner</string>
+	<key>CFBundleName</key>
+	<string>Mac Cleaner</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.2.0</string>
+	<key>CFBundleSignature</key>
+	<string>????</string>
+	<key>CFBundleVersion</key>
+	<string>1.2.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Mac Cleaner analizza la Scrivania per trovare file grandi e duplicati.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Mac Cleaner analizza la cartella Documenti per trovare file grandi e duplicati.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Mac Cleaner analizza i Download per trovare file grandi, duplicati e installer non più necessari.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Mac Cleaner misura lo spazio usato sui volumi collegati.</string>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
 </dict>
 </plist>

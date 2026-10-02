@@ -177,77 +177,133 @@ struct CleaningProgressView: View {
     }
 }
 
+// MARK: - CleanActionBar
+
+/// Always-visible bottom bar of the Clean tab: what is selected, what will
+/// happen to it, and the button that starts the clean-up after a confirmation.
+struct CleanActionBar: View {
+    @EnvironmentObject var lm: LanguageManager
+    @ObservedObject var vm: CleanerViewModel
+    @ObservedObject private var settings = AppSettings.shared
+    @State private var isConfirming = false
+
+    var body: some View {
+        let count = vm.selectedItems.count
+        let size = fmt(vm.selectedBytes)
+
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(count == 0 ? lm[.barNothingSelected]
+                     : count == 1 ? String(format: lm[.barSelectedOneFmt], size)
+                     : String(format: lm[.barSelectedFmt], count, size))
+                    .font(.headline)
+                    .monospacedDigit()
+                Label(settings.moveToTrash ? lm[.barModeTrash] : lm[.barModePermanent],
+                      systemImage: settings.moveToTrash ? "trash" : "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Button {
+                isConfirming = true
+            } label: {
+                Text(lm[.btnClean])
+                    .frame(minWidth: 96)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(count == 0)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
+        .confirmationDialog(count == 1 ? String(format: lm[.confirmTitleOneFmt], size)
+                                       : String(format: lm[.confirmTitleFmt], count, size),
+                            isPresented: $isConfirming,
+                            titleVisibility: .visible) {
+            Button(lm[.btnClean], role: .destructive) { vm.clean() }
+            Button(lm[.uninCancel], role: .cancel) {}
+        } message: {
+            Text(confirmMessage)
+        }
+    }
+
+    private var confirmMessage: String {
+        var lines = [settings.moveToTrash ? lm[.confirmMsgTrash] : lm[.confirmMsgPermanent]]
+        if settings.moveToTrash && vm.selectionIncludesTrash {
+            lines.append(lm[.confirmMsgTrashItem])
+        }
+        let review = vm.selectedReviewCount
+        if review > 0 {
+            lines.append(String(format: lm[.confirmMsgReviewFmt], review))
+        }
+        return lines.joined(separator: "\n\n")
+    }
+
+    private func fmt(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
 // MARK: - DoneView
 
 struct DoneView: View {
     @EnvironmentObject var lm: LanguageManager
-    let bytesFreed: Int64
-    let skippedItems: [String]
-    let onRescan: () -> Void
+    let result: CleanResult
+    let onContinue: () -> Void
+
+    private var hasWarnings: Bool { !result.failures.isEmpty }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 24) {
                 Group {
                     if #available(macOS 15, *) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 80))
-                            .foregroundStyle(.green)
-                            .symbolEffect(.bounce)
+                        statusIcon.symbolEffect(.bounce)
                     } else {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 80))
-                            .foregroundStyle(.green)
+                        statusIcon
                     }
                 }
 
                 VStack(spacing: 8) {
-                    Text(lm[.doneTitle])
+                    Text(hasWarnings ? lm[.doneTitleWarnings] : lm[.doneTitle])
                         .font(.largeTitle.bold())
 
                     Text(lm[.doneFreedLabel])
                         .foregroundStyle(.secondary)
 
-                    Text(ByteCountFormatter.string(fromByteCount: bytesFreed, countStyle: .file))
+                    Text(fmt(result.bytesFreed))
                         .font(.system(size: 48, weight: .bold, design: .rounded))
-                        .foregroundStyle(.green)
-                }
+                        .foregroundStyle(result.bytesFreed > 0 ? .green : .secondary)
 
-                if !skippedItems.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label(String(format: lm[.doneSkippedFmt], skippedItems.count),
-                              systemImage: "lock.fill")
-                            .font(.callout.bold())
-                            .foregroundStyle(.orange)
-
-                        ForEach(skippedItems, id: \.self) { name in
-                            HStack(spacing: 6) {
-                                Image(systemName: "minus.circle.fill")
-                                    .foregroundStyle(.orange)
-                                    .font(.caption)
-                                Text(name)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-
-                        Button(lm[.doneOpenFullDisk]) {
-                            NSWorkspace.shared.open(
-                                URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
-                            )
-                        }
-                        .font(.caption)
-                        .buttonStyle(.plain)
-                        .foregroundStyle(Color.accentColor)
+                    if result.diskFreeAfter > 0 {
+                        Text(String(format: lm[.doneDiskFreeFmt],
+                                    fmt(result.diskFreeBefore), fmt(result.diskFreeAfter)))
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
-                    .padding(12)
-                    .background(Color.orange.opacity(0.1))
-                    .cornerRadius(8)
-                    .frame(maxWidth: 420)
                 }
 
-                Button(action: onRescan) {
-                    Label(lm[.doneNewScan], systemImage: "arrow.clockwise")
+                // Moved, not freed: say so instead of counting it as space
+                // gained.
+                if result.bytesMovedToTrash > 0 {
+                    Label(String(format: lm[.doneTrashedFmt], fmt(result.bytesMovedToTrash)),
+                          systemImage: "trash")
+                        .font(.callout)
+                        .padding(12)
+                        .frame(maxWidth: 460, alignment: .leading)
+                        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+                }
+
+                if hasWarnings {
+                    failuresBox
+                }
+
+                Button(action: onContinue) {
+                    Label(lm[.doneShowResults], systemImage: "list.bullet")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.large)
@@ -255,5 +311,58 @@ struct DoneView: View {
             .padding(40)
             .frame(maxWidth: .infinity)
         }
+    }
+
+    private var statusIcon: some View {
+        Image(systemName: hasWarnings ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+            .font(.system(size: 72))
+            .foregroundStyle(hasWarnings ? .orange : .green)
+    }
+
+    private var failuresBox: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(String(format: lm[.doneFailedFmt], result.failures.count),
+                  systemImage: "exclamationmark.triangle.fill")
+                .font(.callout.bold())
+                .foregroundStyle(.orange)
+
+            ForEach(result.failures, id: \.self) { failure in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "minus.circle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(failure.name)
+                            .font(.callout)
+                        Text(failure.isPermission ? lm[.failPermission] : failure.reason)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if failure.bytesLeft > 0 {
+                        Text(fmt(failure.bytesLeft))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            if result.hasPermissionFailures {
+                Button(lm[.doneOpenFullDisk]) {
+                    NSWorkspace.shared.open(
+                        URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+                    )
+                }
+                .font(.caption)
+                .buttonStyle(.link)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: 460, alignment: .leading)
+        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func fmt(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }

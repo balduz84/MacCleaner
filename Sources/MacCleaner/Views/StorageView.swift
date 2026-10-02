@@ -2,6 +2,9 @@ import SwiftUI
 
 // MARK: - StorageView
 
+/// Where the used space goes: the Data volume split into categories that never
+/// overlap, the part this app cannot read, and the volumes macOS keeps for
+/// itself. Every figure adds up to the "used" total of the disk.
 struct StorageView: View {
     @EnvironmentObject var lm: LanguageManager
     @EnvironmentObject var vm: AppScanStore
@@ -11,83 +14,71 @@ struct StorageView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-
-                // ── Titolo ─────────────────────────────────────────────────
-                Text(lm[.storTitle])
-                    .font(.largeTitle.bold())
-
-                // ── Disco ──────────────────────────────────────────────────
-                diskCard
-                // ── Volumi APFS ────────────────────────────────────────
-                if !vm.apfsVolumes.isEmpty {
-                    apfsCard
-                }
-                // ── Legenda categorie ──────────────────────────────────────
-                if !vm.isScanning {
-                    categoriesList
+            VStack(alignment: .leading, spacing: 20) {
+                header
+                summaryCard
+                dataCard
+                if !vm.macOSVolumes.isEmpty {
+                    macOSCard
                 }
             }
             .padding(28)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: 920, alignment: .leading)
+            .frame(maxWidth: .infinity)
         }
         .onAppear {
-            // Auto-scan only if no scan has ever been run yet.
-            // If the Clean tab already triggered a scan, categories is
-            // non-empty (skeleton or final data) and we leave it alone.
-            if vm.categories.isEmpty && vm.state == .idle {
-                vm.scan()
+            if vm.categories.isEmpty && !vm.isStorageScanning {
+                vm.scanStorage()
             }
         }
     }
 
-    // MARK: - Disk Card
+    // MARK: - Header
 
-    private var diskCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-
-            // Header
-            HStack {
-                Image(systemName: "internaldrive.fill")
-                    .font(.title2)
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(lm[.storDiskLabel])
-                        .font(.headline)
-                    if vm.isScanning {
-                        Text(lm[.storScanning])
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text(String(format: lm[.storTotalFree],
-                                    ByteCountFormatter.string(fromByteCount: vm.diskFree, countStyle: .file)))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-                if vm.isScanning {
-                    ProgressView().scaleEffect(0.7)
-                } else {
-                    Button {
-                        vm.scan()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
+    private var header: some View {
+        HStack {
+            Text(lm[.storTitle])
+                .font(.largeTitle.bold())
+            Spacer()
+            if vm.isStorageScanning {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Button {
+                    vm.rescanStorage()
+                } label: {
+                    Label(lm[.btnRescan], systemImage: "arrow.clockwise")
                 }
             }
+        }
+    }
 
-            // Barra
-            storageBar
+    // MARK: - Summary
 
-            // Totale
-            if !vm.isScanning, vm.diskTotal > 0 {
-                Text(String(format: lm[.storTotalUsed],
-                            ByteCountFormatter.string(fromByteCount: vm.diskUsed, countStyle: .file),
-                            ByteCountFormatter.string(fromByteCount: vm.diskTotal, countStyle: .file)))
-                    .font(.caption)
+    private var summaryCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Label(lm[.storDiskLabel], systemImage: "internaldrive.fill")
+                    .font(.headline)
+                Spacer()
+                Text(String(format: lm[.storTotalUsed], fmt(vm.diskUsed), fmt(vm.diskTotal)))
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            usageBar
+
+            HStack(spacing: 16) {
+                legend(color: Self.macOSColor, text: String(format: lm[.storMacOSSectionFmt], fmt(vm.macOSBytes)))
+                legend(color: .accentColor, text: String(format: lm[.storDataSectionFmt], fmt(vm.dataVolumeBytes)))
+                legend(color: Color(.separatorColor), text: String(format: lm[.storTotalFree], fmt(vm.diskFree)))
+                Spacer()
+            }
+            .font(.caption)
+
+            if vm.isStorageScanning {
+                Text(String(format: lm[.storMeasuringFmt], fmt(vm.measuredBytes), fmt(vm.dataVolumeBytes)))
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
         }
@@ -95,99 +86,90 @@ struct StorageView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 
-    // MARK: - APFS Volumes Card
+    /// One segment per category, then the unreadable part, macOS and the free
+    /// space, all to the same scale.
+    private var usageBar: some View {
+        let segments: [BarSegment] =
+            vm.categories.map { BarSegment(id: $0.id.rawValue, color: $0.color, bytes: $0.bytes, label: lm[$0.id]) }
+            + [BarSegment(id: "unreadable", color: Color(.separatorColor).opacity(0.7),
+                          bytes: vm.unreadableBytes, label: lm[.storUnreadable]),
+               BarSegment(id: "macos", color: Self.macOSColor, bytes: vm.macOSBytes, label: "macOS"),
+               BarSegment(id: "free", color: Color(.separatorColor).opacity(0.18),
+                          bytes: vm.diskFree, label: lm[.storFree])]
+        let total = max(1, segments.reduce(Int64(0)) { $0 + $1.bytes })
 
-    private var apfsCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Header
-            HStack(spacing: 10) {
-                Image(systemName: "square.stack.3d.up.fill")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("APFS Volumes")
-                        .font(.headline)
-                    Text("What's behind the \"Other\" space")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        return GeometryReader { geo in
+            HStack(spacing: 1) {
+                ForEach(segments.filter { $0.bytes > 0 }) { segment in
+                    Rectangle()
+                        .fill(segment.color)
+                        .frame(width: max(1, geo.size.width * Double(segment.bytes) / Double(total)))
+                        .help("\(segment.label): \(fmt(segment.bytes))")
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 16)
-            .padding(.bottom, 12)
+        }
+        .frame(height: 22)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
 
+    // MARK: - Data volume
+
+    private var dataCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            sectionHeader(String(format: lm[.storDataSectionFmt], fmt(vm.dataVolumeBytes)), note: nil)
             Divider()
 
-            ForEach(vm.apfsVolumes) { vol in
-                APFSVolumeRow(vol: vol)
-                if vol.id != vm.apfsVolumes.last?.id {
-                    Divider().padding(.leading, 56)
+            if vm.categories.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding(24)
+            }
+
+            ForEach(vm.categories) { cat in
+                StorageRow(icon: cat.icon, tint: cat.color,
+                           title: lm[cat.id], detail: description(of: cat.id),
+                           bytes: cat.bytes, fraction: fraction(cat.bytes, of: vm.dataVolumeBytes),
+                           isNavigable: !cat.paths.isEmpty)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        guard !cat.paths.isEmpty else { return }
+                        onNavigate?(cat.paths, lm[cat.id])
+                    }
+                    .help(cat.paths.isEmpty ? "" : lm[.storOpenInAnalysis])
+                Divider().padding(.leading, storageRowTextInset)
+            }
+
+            // What the walk could not read, so the rows still add up.
+            if vm.unreadableBytes > 500_000_000 {
+                StorageRow(icon: "lock.fill", tint: .gray,
+                           title: lm[.storUnreadable], detail: lm[.storDescUnreadable],
+                           bytes: vm.unreadableBytes,
+                           fraction: fraction(vm.unreadableBytes, of: vm.dataVolumeBytes)) {
+                    Button(lm[.permOpenSettings]) {
+                        NSWorkspace.shared.open(
+                            URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
+                    }
+                    .controlSize(.small)
                 }
             }
         }
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 
-    // MARK: - Storage Bar
+    // MARK: - macOS volumes
 
-    private var storageBar: some View {
-        GeometryReader { geo in
-            let pad: CGFloat = 6
-            let barWidth = geo.size.width - pad * 2
-
-            ZStack(alignment: .leading) {
-                if vm.isScanning {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(Color(.separatorColor).opacity(0.25))
-                        .shimmer()
-                } else {
-                    HStack(spacing: 1) {
-                        let displayCats = vm.categories.filter { $0.id != .storFree }
-                        let free = vm.categories.first(where: { $0.id == .storFree })
-
-                        ForEach(displayCats) { cat in
-                            let w = max(1, barWidth * cat.fraction)
-                            RoundedRectangle(cornerRadius: 3)
-                                .fill(cat.color)
-                                .frame(width: w)
-                                .help(localizedName(cat.id) + ": " +
-                                      ByteCountFormatter.string(fromByteCount: cat.bytes, countStyle: .file))
-                        }
-                        if let free {
-                            let w = max(1, barWidth * free.fraction)
-                            RoundedRectangle(cornerRadius: 3)
-                                .fill(Color(.separatorColor).opacity(0.15))
-                                .frame(width: w)
-                        }
-                    }
-                }
-            }
-            .frame(width: barWidth, height: 26)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.black.opacity(0.18), lineWidth: 1))
-            .position(x: geo.size.width / 2, y: 13)
-        }
-        .frame(height: 26)
-    }
-
-    // MARK: - Categories list
-
-    private var categoriesList: some View {
-        LazyVStack(spacing: 0) {
-            ForEach(vm.categories.filter { $0.id != .storFree }) { cat in
-                let isNavigable = !cat.paths.isEmpty && cat.id != .storOther && !cat.isCalculating
-                StorageCategoryRow(cat: cat,
-                                   name: localizedName(cat.id),
-                                   subtitle: categorySubtitle(cat.id),
-                                   isNavigable: isNavigable)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if isNavigable {
-                        onNavigate?(cat.paths, localizedName(cat.id))
-                    }
-                }
-                if cat.id != vm.categories.filter({ $0.id != .storFree }).last?.id {
-                    Divider().padding(.leading, 48)
+    private var macOSCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            sectionHeader(String(format: lm[.storMacOSSectionFmt], fmt(vm.macOSBytes)),
+                          note: lm[.storMacOSNote])
+            Divider()
+            ForEach(vm.macOSVolumes) { volume in
+                let text = volumeText(volume.role)
+                StorageRow(icon: volume.role.icon, tint: Self.macOSColor,
+                           title: text.title, detail: text.detail,
+                           bytes: volume.bytes, fraction: fraction(volume.bytes, of: vm.macOSBytes))
+                if volume.id != vm.macOSVolumes.last?.id {
+                    Divider().padding(.leading, storageRowTextInset)
                 }
             }
         }
@@ -196,222 +178,139 @@ struct StorageView: View {
 
     // MARK: - Helpers
 
-    private func localizedName(_ key: LKey) -> String {
-        lm[key]
-    }
+    /// Darker than the "System" category, which sits next to it in the bar.
+    private static let macOSColor = Color(red: 0.3, green: 0.3, blue: 0.34)
 
-    // Short subtitle shown under each category name.
-    // These are intentionally technical (paths/examples) so they stay in English.
-    private func categorySubtitle(_ id: LKey) -> String {
-        switch id {
-        case .storApps:        return "/Applications, ~/Applications"
-        case .storAppData:     return "~/Library/Application Support, Containers, Group Containers"
-        case .storDeveloper:   return "~/Library/Developer, Xcode archives, Simulators"
-        case .storDocuments:   return "~/Documents, ~/Desktop, ~/Downloads"
-        case .storPhotosVideos:return "~/Pictures, Photos library"
-        case .storMusic:       return "~/Music, Apple Music library"
-        case .storMovies:      return "~/Movies"
-        case .storCaches:      return "~/Library/Caches, /Library/Caches, /private/var/folders"
-        case .storLogs:        return "~/Library/Logs, /var/log, /private/var/log"
-        case .storiOSBackups:  return "~/Library/Application Support/MobileSync/Backup"
-        case .storTrash:       return "~/.Trash, /.Trashes"
-        case .storSystem:      return "/private/var/db, /System/Library/dyld, system daemons"
-        case .storOther:       return "APFS snapshots, sealed system volume, unscanned files"
-        default:               return ""
-        }
-    }
-}
-
-// MARK: - APFSVolumeRow
-
-private struct APFSVolumeRow: View {
-    let vol: APFSVolume
-    @State private var expanded = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 14) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(vol.role.color.opacity(0.15))
-                            .frame(width: 34, height: 34)
-                        Image(systemName: vol.role.icon)
-                            .foregroundStyle(vol.role.color)
-                            .font(.system(size: 15, weight: .semibold))
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(vol.role.displayName)
-                            .font(.body)
-                            .foregroundStyle(.primary)
-                        HStack(spacing: 6) {
-                            Text(vol.sizeFormatted)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text("·")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                            Text(vol.diskID)
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                                .monospacedDigit()
-                        }
-                    }
-
-                    Spacer()
-
-                    // Badge non-cleanable
-                    if !vol.role.isCleanable {
-                        Text("System")
-                            .font(.caption2)
-                            .fontWeight(.medium)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color(.separatorColor).opacity(0.2),
-                                        in: RoundedRectangle(cornerRadius: 4))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Image(systemName: "chevron.right")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if expanded {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "info.circle")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 1)
-                    Text(vol.role.description)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 12)
-                .padding(.leading, 48)
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-        }
-    }
-}
-
-// MARK: - StorageCategoryRow
-
-private struct StorageCategoryRow: View {
-    let cat: StorageCategory
-    let name: String
-    let subtitle: String
-    var isNavigable: Bool = false
-
-    var body: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(cat.color.opacity(0.15))
-                    .frame(width: 34, height: 34)
-                Image(systemName: cat.icon)
-                    .foregroundStyle(cat.color)
-                    .font(.system(size: 15, weight: .semibold))
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(name)
-                    .font(.body)
-                if cat.isCalculating {
-                    Text("—")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    HStack(spacing: 6) {
-                        Text(ByteCountFormatter.string(fromByteCount: cat.bytes, countStyle: .file))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        if !subtitle.isEmpty {
-                            Text("·")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                            Text(subtitle)
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-            }
-
-            Spacer()
-
-            // Chevron for navigable rows, mini bar for others
-            if isNavigable {
-                Image(systemName: "chevron.right")
+    private func sectionHeader(_ title: String, note: String?) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.headline)
+                .monospacedDigit()
+            if let note {
+                Text(note)
                     .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .padding(.leading, 4)
-            } else if !cat.isCalculating && cat.fraction > 0 {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(Color(.separatorColor).opacity(0.2))
-                            .frame(height: 6)
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(cat.color)
-                            .frame(width: max(4, geo.size.width * min(1, cat.fraction)), height: 6)
-                    }
-                }
-                .frame(width: 80, height: 6)
-            } else if cat.isCalculating {
-                RoundedRectangle(cornerRadius: 3)
-                    .fill(Color(.separatorColor).opacity(0.2))
-                    .frame(width: 80, height: 6)
-                    .shimmer()
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
     }
-}
 
-// MARK: - Shimmer modifier
+    private func legend(color: Color, text: String) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 8, height: 8)
+            Text(text)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+    }
 
-private struct ShimmerModifier: ViewModifier {
-    @State private var phase: CGFloat = -1
+    private func fraction(_ part: Int64, of whole: Int64) -> Double {
+        whole > 0 ? min(1, Double(part) / Double(whole)) : 0
+    }
 
-    func body(content: Content) -> some View {
-        content
-            .overlay(
-                GeometryReader { geo in
-                    LinearGradient(
-                        gradient: Gradient(colors: [
-                            Color.white.opacity(0),
-                            Color.white.opacity(0.4),
-                            Color.white.opacity(0),
-                        ]),
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(width: geo.size.width * 0.6)
-                    .offset(x: phase * (geo.size.width + geo.size.width * 0.6))
-                    .animation(.linear(duration: 1.2).repeatForever(autoreverses: false), value: phase)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-            )
-            .onAppear { phase = 1 }
+    private func fmt(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private func description(of category: LKey) -> String {
+        switch category {
+        case .storApps:          return lm[.storDescApps]
+        case .storDocuments:     return lm[.storDescDocuments]
+        case .storDeveloper:     return lm[.storDescDeveloper]
+        case .storAppData:       return lm[.storDescAppData]
+        case .storCloud:         return lm[.storDescCloud]
+        case .storCaches:        return lm[.storDescCaches]
+        case .storLogs:          return lm[.storDescLogs]
+        case .storPhotosVideos:  return lm[.storDescPhotos]
+        case .storMusic:         return lm[.storDescMusic]
+        case .storMovies:        return lm[.storDescMovies]
+        case .storiOSBackups:    return lm[.storDescBackups]
+        case .storTrash:         return lm[.storDescTrash]
+        case .storSystem:        return lm[.storDescSystem]
+        case .storPendingUpdate: return lm[.storDescPendingUpdate]
+        case .storHomeOther:     return lm[.storDescHomeOther]
+        default:                 return ""
+        }
+    }
+
+    private func volumeText(_ role: APFSVolume.Role) -> (title: String, detail: String) {
+        switch role {
+        case .system:   return (lm[.storVolSystem], lm[.storVolSystemDesc])
+        case .preboot:  return (lm[.storVolPreboot], lm[.storVolPrebootDesc])
+        case .vm:       return (lm[.storVolVM], lm[.storVolVMDesc])
+        case .recovery: return (lm[.storVolRecovery], lm[.storVolRecoveryDesc])
+        case .data, .unknown: return (lm[.storVolOther], lm[.storVolOtherDesc])
+        }
     }
 }
 
-private extension View {
-    func shimmer() -> some View {
-        modifier(ShimmerModifier())
+// MARK: - StorageRow
+
+/// Where the text of a `StorageRow` starts, so separators line up with it.
+private let storageRowTextInset: CGFloat = 16 + 28 + 12
+
+private struct BarSegment: Identifiable {
+    let id: String
+    let color: Color
+    let bytes: Int64
+    let label: String
+}
+
+private struct StorageRow<Accessory: View>: View {
+    let icon: String
+    let tint: Color
+    let title: String
+    let detail: String
+    let bytes: Int64
+    let fraction: Double
+    var isNavigable: Bool = false
+    @ViewBuilder var accessory: () -> Accessory
+
+    var body: some View {
+        HStack(spacing: 12) {
+            CategoryIcon(symbol: icon, tint: tint, size: 28)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 16)
+
+            accessory()
+
+            VStack(alignment: .trailing, spacing: 5) {
+                Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                    .font(.callout.monospacedDigit())
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color(.separatorColor).opacity(0.25))
+                        Capsule().fill(tint)
+                            .frame(width: max(3, geo.size.width * fraction))
+                    }
+                }
+                .frame(width: 90, height: 4)
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .opacity(isNavigable ? 1 : 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+}
+
+extension StorageRow where Accessory == EmptyView {
+    init(icon: String, tint: Color, title: String, detail: String,
+         bytes: Int64, fraction: Double, isNavigable: Bool = false) {
+        self.init(icon: icon, tint: tint, title: title, detail: detail,
+                  bytes: bytes, fraction: fraction, isNavigable: isNavigable,
+                  accessory: { EmptyView() })
     }
 }

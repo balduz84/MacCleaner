@@ -39,8 +39,9 @@ if [ -f "$ICNS" ]; then
   cp "$ICNS" "$RES_DIR/AppIcon.icns"
 fi
 
-# Firma ad-hoc (necessaria per aprire la UI su macOS)
-codesign --force --deep --sign - "$APP_BUNDLE"
+# Firma il bundle (certificato reale se disponibile, altrimenti ad-hoc)
+source "$SCRIPT_DIR/Support/signing.sh"
+sign_app "$APP_BUNDLE"
 
 echo "✅  Bundle pronto: $APP_BUNDLE"
 echo "🚀  Avvio Mac Cleaner…"

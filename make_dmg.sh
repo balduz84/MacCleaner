@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 APP_NAME="MacCleaner"
-VERSION="1.0.4"
+VERSION="1.2.0"
 APP_BUNDLE="$SCRIPT_DIR/$APP_NAME.app"
 DMG_NAME="${APP_NAME}-${VERSION}.dmg"
 DMG_TMP="$SCRIPT_DIR/dmg_tmp"
@@ -38,8 +38,9 @@ cp "$BINARY" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 cp "$SCRIPT_DIR/Support/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 [ -f "$ICNS" ] && cp "$ICNS" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
-# Firma ad-hoc
-codesign --force --deep --sign - "$APP_BUNDLE"
+# Firma il bundle (certificato reale se disponibile, altrimenti ad-hoc)
+source "$SCRIPT_DIR/Support/signing.sh"
+sign_app "$APP_BUNDLE"
 echo "✅  Bundle firmato: $APP_BUNDLE"
 
 # ── 3. Prepara cartella staging DMG ──────────────────────────────────────────

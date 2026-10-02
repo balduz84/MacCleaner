@@ -20,10 +20,7 @@ final class SpaceTreeViewModel: ObservableObject {
         scanProgress = "Calculating sizes…"
 
         scanTask = Task {
-            // Calcola dimensioni root in parallelo con du -sk
-            await DiskTreeService.shared.loadRootSizes(roots)
-
-            // Poi carica il primo livello di figli per ogni root
+            // Il primo livello di figli dà anche la dimensione di ogni root.
             await withTaskGroup(of: Void.self) { group in
                 for root in roots {
                     group.addTask {
@@ -36,6 +33,7 @@ final class SpaceTreeViewModel: ObservableObject {
             }
 
             guard !Task.isCancelled else { return }
+            roots.sort { $0.sizeBytes > $1.sizeBytes }
             isScanning   = false
             scanProgress = ""
         }
@@ -62,7 +60,6 @@ final class SpaceTreeViewModel: ObservableObject {
         scanProgress = title
 
         scanTask = Task {
-            await DiskTreeService.shared.loadRootSizes(nodes)
             await withTaskGroup(of: Void.self) { group in
                 for node in nodes {
                     group.addTask {
@@ -94,12 +91,25 @@ final class SpaceTreeViewModel: ObservableObject {
 
     /// Elimina la cartella dal disco e la rimuove dall'albero in memoria.
     /// Ritorna nil se ok, altrimenti il messaggio di errore.
+    ///
+    /// Passa da `SafetyGuard` e rispetta l'impostazione "sposta nel Cestino"
+    /// come la pulizia: prima questo pulsante cancellava definitivamente
+    /// qualunque cartella, anche Documenti o Applicazioni.
     func deleteNode(_ node: FolderNode, from parent: FolderNode?) async -> String? {
+        let safety = SafetyGuard.shared
+        if let reason = safety.blockReason(for: node.path) {
+            return reason
+        }
+        let useTrash = UserDefaults.standard.bool(forKey: AppSettings.Key.moveToTrash)
+            && !safety.isInTrash(node.path)
         do {
-            try FileManager.default.removeItem(atPath: node.path)
+            try CleanerService.shared.remove(path: node.path, useTrash: useTrash)
         } catch {
             return error.localizedDescription
         }
+        DeletionLogService.shared.append(DeletionRecord(
+            date: Date(), path: node.path, displayName: node.name, source: "diskAnalysis",
+            bytes: node.sizeBytes, movedToTrash: useTrash, succeeded: true))
 
         // Rimuovi dall'albero e aggiorna la dimensione del padre
         let sizeFreed = node.sizeBytes
